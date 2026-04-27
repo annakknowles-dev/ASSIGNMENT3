@@ -1,0 +1,158 @@
+
+library(shiny)
+library(shinydashboard)
+library(mongolite)
+library(DT)
+library(jsonlite)
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+
+db_connection <- mongo(collection = "ProvenanceLogs", 
+                       db = "GenomicDashboard", 
+                       url = "mongodb://localhost:27017")
+
+raw_data <- db_connection$find()
+
+seqfu_status <- c()
+file_sizes <- c()
+
+for(i in 1:nrow(raw_data)){
+  gen_list <- raw_data$generated[[i]]
+  
+  seqfu_row <- gen_list[gen_list$label == "Verificació Seqfu", ]
+  if(nrow(seqfu_row) > 0) seqfu_status <- c(seqfu_status, seqfu_row$value[1]) else seqfu_status <- c(seqfu_status, "UNKNOWN")
+  
+  size_row <- gen_list[gen_list$label == "FASTQ Files", ]
+  if(nrow(size_row) > 0) file_sizes <- c(file_sizes, as.numeric(size_row$totalSizeBytes[1])) else file_sizes <- c(file_sizes, 0)
+}
+
+raw_data$seqfu_status <- seqfu_status
+raw_data$file_size_bytes <- file_sizes
+
+raw_data$duration_sec <- as.numeric(difftime(ymd_hms(raw_data$endTime), ymd_hms(raw_data$startTime), units = "secs"))
+
+ui <- dashboardPage(
+  
+  dashboardHeader(title = "Provenance Monitor", titleWidth = 250),
+  
+  dashboardSidebar(
+    width = 250,
+    sidebarMenu(
+      menuItem("Dashboard", tabName = "dashboard", icon = icon("dashboard"))
+    ),
+    br(),
+    selectInput(inputId = "nodeFilter", 
+                label = "Filter by Execution Node:", 
+                choices = c("All Nodes", unique(raw_data$executionNode)),
+                selected = "All Nodes")
+  ),
+  
+  dashboardBody(
+    tabItems(
+      tabItem(tabName = "dashboard",
+              
+              fluidRow(
+                valueBoxOutput("totalLogsBox", width = 4),
+                valueBoxOutput("healthBox", width = 4),
+                valueBoxOutput("throughputBox", width = 4)
+              ),
+              
+              fluidRow(
+                box(title = "System Health: Seqfu Checks", status = "danger", solidHeader = TRUE, width = 6,
+                    plotOutput("healthChart", height = "250px")),
+                box(title = "Efficiency: Processing Time per Node", status = "warning", solidHeader = TRUE, width = 6,
+                    plotOutput("efficiencyChart", height = "250px"))
+              ),
+              
+              fluidRow(
+                box(
+                  title = "Execution Logs (Click any row to view full JSON-LD)", 
+                  status = "primary", 
+                  solidHeader = TRUE, 
+                  width = 12,
+                  DTOutput("logTable")
+                )
+              )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+  
+  filtered_data <- reactive({
+    if (input$nodeFilter == "All Nodes") {
+      return(raw_data)
+    } else {
+      return(raw_data %>% filter(executionNode == input$nodeFilter))
+    }
+  })
+  
+  output$totalLogsBox <- renderValueBox({
+    valueBox(nrow(filtered_data()), "Logs Processed", icon = icon("file-code"), color = "blue")
+  })
+  
+  output$healthBox <- renderValueBox({
+    failed_count <- sum(grepl("FAIL", filtered_data()$seqfu_status))
+    box_color <- if(failed_count > 0) "red" else "green"
+    valueBox(failed_count, "Failed Seqfu Checks", icon = icon("heartbeat"), color = box_color)
+  })
+  
+  output$throughputBox <- renderValueBox({
+    total_gb <- sum(filtered_data()$file_size_bytes, na.rm = TRUE) / (1024^3)
+    valueBox(paste0(round(total_gb, 2), " GB"), "Total Data Moved", icon = icon("database"), color = "purple")
+  })
+  
+  output$healthChart <- renderPlot({
+    ggplot(filtered_data(), aes(x = seqfu_status, fill = seqfu_status)) +
+      geom_bar() +
+      scale_fill_manual(values = c("OK PE" = "#00a65a", "FAIL PE" = "#dd4b39")) +
+      theme_minimal() +
+      labs(x = "Seqfu Status", y = "Count") +
+      theme(legend.position = "none")
+  })
+  
+  output$efficiencyChart <- renderPlot({
+    if(input$nodeFilter == "All Nodes"){
+      ggplot(filtered_data(), aes(x = executionNode, y = duration_sec, fill = executionNode)) +
+        geom_boxplot() +
+        theme_minimal() +
+        labs(x = "Execution Node", y = "Duration (Seconds)") +
+        theme(legend.position = "none")
+    } else {
+      ggplot(filtered_data(), aes(x = duration_sec)) +
+        geom_histogram(fill = "#f39c12", bins = 10, color = "white") +
+        theme_minimal() +
+        labs(x = "Duration (Seconds)", y = "Count")
+    }
+  })
+  
+  output$logTable <- renderDT({
+    display_df <- filtered_data() %>%
+      select(ID = `@id`, Node = executionNode, Seqfu = seqfu_status, `Duration (s)` = duration_sec)
+    
+    datatable(display_df, options = list(pageLength = 5, scrollX = TRUE), selection = 'single', rownames = FALSE)
+  })
+  
+  observeEvent(input$logTable_rows_selected, {
+    selected_row <- input$logTable_rows_selected
+    if (length(selected_row) > 0) {
+      record <- filtered_data()[selected_row, ]
+      
+      record$seqfu_status <- NULL
+      record$file_size_bytes <- NULL
+      record$duration_sec <- NULL
+      
+      json_text <- toJSON(record, pretty = TRUE, auto_unbox = TRUE)
+      
+      showModal(modalDialog(
+        title = paste("Full Provenance Schema:", record$`@id`),
+        tags$pre(json_text), 
+        size = "l", easyClose = TRUE, footer = modalButton("Close")
+      ))
+    }
+  })
+}
+
+shinyApp(ui, server)
